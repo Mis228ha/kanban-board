@@ -1,0 +1,133 @@
+.topbar-icon-btn:disabled {
+  opacity: 0.32;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+/* ── Field-level validation errors ─────────────────────────── */
+.input--error {
+  border-color: var(--p-high) !important;
+  box-shadow: 0 0 0 3px var(--p-high-bg) !important;
+}
+
+.field-error {
+  font-size: 11.5px;
+  color: var(--p-high);
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  animation: errFadeIn 200ms ease both;
+}
+
+.field-error::before {
+  content: '!';
+  width: 14px;
+  height: 14px;
+  background: var(--p-high);
+  color: #fff;
+  border-radius: 50%;
+  font-size: 9px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+@keyframes errFadeIn {
+  from { opacity: 0; transform: translateY(-4px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+/* ── Character counter ──────────────────────────────────────── */
+.char-counter {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: right;
+  margin-top: 3px;
+  height: 14px;
+  transition: color var(--dur-fast);
+}
+
+.char-counter.warn  { color: var(--p-med); }
+.char-counter.limit { color: var(--p-high); }
+
+/* ── Card edit button ───────────────────────────────────────── */
+.card__btn--edit:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* ── Card "edited" indicator ───────────────────────────────── */
+.card__edited {
+  font-size: 10px;
+  color: var(--text-muted);
+  opacity: 0.6;
+}
+
+/* ── Sidebar data action buttons ────────────────────────────── */
+.sidebar__section--data {
+  border-bottom: 1px solid var(--border-light);
+}
+
+.sidebar-action-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  color: var(--text-secondary);
+  transition: background var(--dur-fast), color var(--dur-fast);
+  margin-bottom: 2px;
+  text-align: left;
+}
+
+.sidebar-action-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* ── Toast type variants ────────────────────────────────────── */
+.toast[data-type="warn"] {
+  background: var(--p-med);
+  color: #000;
+}
+
+.toast[data-type="error"] {
+  background: var(--p-high);
+  color: #fff;
+}
+
+/* ── Modal form label asterisk ──────────────────────────────── */
+.form-label span[aria-label="обязательное поле"] {
+  color: var(--p-high);
+  margin-left: 2px;
+}
+
+/* ── Priority chip aria-pressed state ──────────────────────── */
+.prio-chip[aria-pressed="true"] {
+  /* Reinforces the active class visually for screen readers */
+}
+
+/* ── Visually hidden (accessibility) ───────────────────────── */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ── Form label optional text ───────────────────────────────── */
+.form-label__opt {
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
