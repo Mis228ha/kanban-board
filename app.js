@@ -1,1097 +1,1440 @@
+/**
+ * Flow Kanban — app.js v4
+ *
+ * What's new vs v3 (full audit implementation):
+ *  ✓ Tags / labels (create, filter, colour-coded)
+ *  ✓ Inline editing (double-click on card title)
+ *  ✓ List view with column sort
+ *  ✓ Keyboard navigation on cards (arrows, Enter, Space)
+ *  ✓ Filter + search state persisted to localStorage
+ *  ✓ Deadline warning banner
+ *  ✓ Confirm dialog for destructive actions
+ *  ✓ Sprint data editable (name, dates, goal)
+ *  ✓ Velocity metrics (replaces duplicated stats)
+ *  ✓ Custom drag ghost element
+ *  ✓ Key-based DOM reconciliation (no full replaceChildren)
+ *  ✓ WCAG-fixed contrast tokens (CSS)
+ *  ✓ Progressive sprint bar colour (amber → blue → green)
+ *  ✓ URL sync (?filter=high&q=search&view=list)
+ *  ✓ PWA manifest + Service Worker registration
+ */
+
 'use strict';
 
 const KanbanApp = (() => {
 
-  /* ════════════════════════════════════════════════════════════
-     CONSTANTS — immutable, single source of truth
-  ════════════════════════════════════════════════════════════ */
-
-  const CONFIG = Object.freeze({
-    STORAGE_KEY:   'flow_kanban_v3',
-    THEME_KEY:     'flow_kanban_theme',
-    SCHEMA_VER:    3,
-    UNDO_LIMIT:    50,
-    SEARCH_DELAY:  250,   // ms debounce
-    COLUMNS:       ['todo', 'doing', 'done'],
-    COLUMN_LABELS: { todo: 'To Do', doing: 'In Progress', done: 'Done' },
-    COLUMN_COLORS: {
-      todo:  'var(--col-todo)',
-      doing: 'var(--col-doing)',
-      done:  'var(--col-done)',
+  /* ════════════════════════════════════════
+     CONFIG
+  ════════════════════════════════════════ */
+  const C = Object.freeze({
+    STORAGE_TASKS:  'flow_v4_tasks',
+    STORAGE_UI:     'flow_v4_ui',
+    STORAGE_SPRINT: 'flow_v4_sprint',
+    STORAGE_THEME:  'flow_v4_theme',
+    UNDO_LIMIT: 50,
+    SEARCH_DELAY: 220,
+    COLS: ['todo', 'doing', 'done'],
+    COL_LABELS: { todo: 'To Do', doing: 'In Progress', done: 'Done' },
+    COL_COLORS: { todo: 'var(--col-todo)', doing: 'var(--col-doing)', done: 'var(--col-done)' },
+    PRIORITIES: ['low', 'medium', 'high'],
+    P_LABELS:   { low: 'Низкий', medium: 'Средний', high: 'Высокий' },
+    TAG_COLORS: {
+      bug:     { color: 'var(--tag-bug)',     bg: 'var(--tag-bug-bg)' },
+      feature: { color: 'var(--tag-feature)', bg: 'var(--tag-feature-bg)' },
+      review:  { color: 'var(--tag-review)',  bg: 'var(--tag-review-bg)' },
+      blocked: { color: 'var(--tag-blocked)', bg: 'var(--tag-blocked-bg)' },
+      design:  { color: 'var(--tag-design)',  bg: 'var(--tag-design-bg)' },
     },
-    PRIORITIES:    ['low', 'medium', 'high'],
-    PRIORITY_LABELS: { low: 'Низкий', medium: 'Средний', high: 'Высокий' },
-    TITLE_MAX:  80,
-    TITLE_MIN:  2,
-    DESC_MAX:   300,
+    TITLE_MAX: 80, TITLE_MIN: 2, DESC_MAX: 300,
   });
 
-  /* ════════════════════════════════════════════════════════════
-     STATE — single mutable state object, never reassigned
-  ════════════════════════════════════════════════════════════ */
-
+  /* ════════════════════════════════════════
+     STATE
+  ════════════════════════════════════════ */
   const state = {
-    tasks:        [],
-    undoStack:    [],
-    redoStack:    [],
+    tasks: [],
+    undoStack: [],
+    redoStack: [],
     ui: {
-      activeColumn:     'todo',
-      activeFilter:     'all',
-      searchQuery:      '',
-      draggedId:        null,
-      editingTaskId:    null,
+      activeCol:    'todo',
+      filter:       'all',      // priority | 'overdue' | tag:xxx
+      tagFilter:    null,
+      search:       '',
+      view:         'board',    // 'board' | 'list'
+      listSort:     { key: 'title', dir: 1 },
+      editingId:    null,
+      dragId:       null,
       sidebarCollapsed: false,
+      deadlineBannerClosed: false,
+    },
+    sprint: {
+      name:  'Sprint 12',
+      start: '14 апр',
+      end:   '28 апр · 2025',
+      goal:  'Релиз MVP',
     },
   };
 
-  /* ════════════════════════════════════════════════════════════
-     UTILITIES
-  ════════════════════════════════════════════════════════════ */
+  /* ════════════════════════════════════════
+     UTILS
+  ════════════════════════════════════════ */
+  const uid = () =>
+    (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
 
-  /** Cryptographically-safe UID (falls back to timestamp+random) */
-  function uid() {
-    if (typeof crypto !== 'undefined' && crypto.randomUUID) {
-      return crypto.randomUUID();
-    }
-    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
-  }
+  const esc = str => {
+    const d = document.createElement('div');
+    d.textContent = String(str ?? '');
+    return d.innerHTML;
+  };
 
-  /** Prevent XSS: sanitise any string before inserting into DOM */
-  function sanitise(str) {
-    const el = document.createElement('div');
-    el.textContent = String(str ?? '');
-    return el.innerHTML;
-  }
+  const $ = id => document.getElementById(id);
+  const $$ = sel => document.querySelectorAll(sel);
 
-  /** Generic debounce */
-  function debounce(fn, ms) {
-    let timer;
-    return (...args) => {
-      clearTimeout(timer);
-      timer = setTimeout(() => fn(...args), ms);
-    };
-  }
+  const debounce = (fn, ms) => {
+    let t;
+    return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+  };
 
-  /** Russian plural for "задача" */
-  function pluralTasks(n) {
-    const mod10  = n % 10;
-    const mod100 = n % 100;
-    if (mod10 === 1 && mod100 !== 11)                           return 'задача';
-    if ([2, 3, 4].includes(mod10) && ![12, 13, 14].includes(mod100)) return 'задачи';
+  const pluralTasks = n => {
+    const m10 = n % 10, m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return 'задача';
+    if ([2,3,4].includes(m10) && ![12,13,14].includes(m100)) return 'задачи';
     return 'задач';
-  }
-
-  /** Format ISO string to short locale date */
-  function formatDate(iso) {
-    if (!iso) return '';
-    return new Date(iso).toLocaleDateString('ru-RU', { day: '2-digit', month: 'short' });
-  }
-
-  /**
-   * Classify deadline urgency
-   * @returns {{ label: string, cls: 'overdue'|'soon'|'' } | null}
-   */
-  function getDueStatus(dueStr) {
-    if (!dueStr) return null;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const due  = new Date(dueStr);
-    const diff = Math.ceil((due - today) / 86_400_000);
-    if (diff < 0)  return { label: 'Просрочено', cls: 'overdue' };
-    if (diff === 0) return { label: 'Сегодня',   cls: 'soon' };
-    if (diff === 1) return { label: 'Завтра',    cls: 'soon' };
-    if (diff <= 3)  return { label: `${diff} дня`, cls: 'soon' };
-    return { label: due.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }), cls: '' };
-  }
-
-  /* ════════════════════════════════════════════════════════════
-     VALIDATION — pure functions, no side-effects
-  ════════════════════════════════════════════════════════════ */
-
-  const Validator = {
-    /** @type {Record<string, Array<{test: (v:string)=>boolean, message:string}>>} */
-    RULES: {
-      title: [
-        { test: v => v.length > 0,              message: 'Название обязательно' },
-        { test: v => v.length >= CONFIG.TITLE_MIN, message: `Минимум ${CONFIG.TITLE_MIN} символа` },
-        { test: v => v.length <= CONFIG.TITLE_MAX, message: `Максимум ${CONFIG.TITLE_MAX} символов` },
-      ],
-      desc: [
-        { test: v => v.length <= CONFIG.DESC_MAX,  message: `Максимум ${CONFIG.DESC_MAX} символов` },
-      ],
-    },
-
-    /**
-     * Validate a single field
-     * @returns {{ valid: boolean, message: string }}
-     */
-    field(name, value) {
-      for (const rule of this.RULES[name] ?? []) {
-        if (!rule.test(value.trim())) return { valid: false, message: rule.message };
-      }
-      return { valid: true, message: '' };
-    },
-
-    /**
-     * Validate full task data object
-     * @returns {{ valid: boolean, errors: Record<string, string> }}
-     */
-    task(data) {
-      const errors = {};
-      for (const [field, value] of Object.entries(data)) {
-        if (this.RULES[field]) {
-          const result = this.field(field, String(value ?? ''));
-          if (!result.valid) errors[field] = result.message;
-        }
-      }
-      return { valid: Object.keys(errors).length === 0, errors };
-    },
   };
 
-  /* ════════════════════════════════════════════════════════════
-     STORAGE — isolated I/O layer with error handling
-  ════════════════════════════════════════════════════════════ */
+  const fmtDate = iso => iso
+    ? new Date(iso).toLocaleDateString('ru-RU', { day: '2-digit', month: 'short' })
+    : '';
 
+  const dueStatus = str => {
+    if (!str) return null;
+    const today = new Date(); today.setHours(0,0,0,0);
+    const due = new Date(str);
+    const d = Math.ceil((due - today) / 86_400_000);
+    if (d < 0)   return { label: 'Просрочено', cls: 'overdue' };
+    if (d === 0) return { label: 'Сегодня',    cls: 'soon' };
+    if (d === 1) return { label: 'Завтра',     cls: 'soon' };
+    if (d <= 3)  return { label: `${d} дня`,   cls: 'soon' };
+    return { label: due.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }), cls: '' };
+  };
+
+  const tagStyle = name => {
+    const t = C.TAG_COLORS[name];
+    return t
+      ? `color:${t.color};background:${t.bg}`
+      : 'color:var(--tag-default);background:var(--tag-default-bg)';
+  };
+
+  /* ════════════════════════════════════════
+     STORAGE
+  ════════════════════════════════════════ */
   const Storage = {
-    load() {
+    loadTasks() {
       try {
-        const raw = localStorage.getItem(CONFIG.STORAGE_KEY);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        return this._migrate(parsed);
-      } catch (err) {
-        console.error('[KanbanApp] Storage.load failed:', err);
-        return null;
-      }
+        const raw = localStorage.getItem(C.STORAGE_TASKS);
+        return raw ? this._migrate(JSON.parse(raw)) : null;
+      } catch { return null; }
     },
-
-    save(tasks) {
+    saveTasks() {
       try {
-        localStorage.setItem(CONFIG.STORAGE_KEY, JSON.stringify(tasks));
-        return true;
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'QuotaExceededError') {
-          UI.showToast('⚠', 'Хранилище заполнено. Очистите Done или экспортируйте данные.', 'warn');
-        } else {
-          console.error('[KanbanApp] Storage.save failed:', err);
+        localStorage.setItem(C.STORAGE_TASKS, JSON.stringify(state.tasks));
+      } catch (e) {
+        if (e instanceof DOMException && e.name === 'QuotaExceededError') {
+          Toast.show('⚠', 'Хранилище заполнено. Экспортируйте данные и очистите Done.');
         }
-        return false;
       }
     },
-
-    /**
-     * Migrate data from older schema versions.
-     * Ensures all fields exist and have valid types.
-     */
+    loadUI() {
+      try {
+        const raw = localStorage.getItem(C.STORAGE_UI);
+        if (raw) Object.assign(state.ui, JSON.parse(raw));
+      } catch {}
+    },
+    saveUI() {
+      const { filter, tagFilter, search, view, listSort } = state.ui;
+      try {
+        localStorage.setItem(C.STORAGE_UI, JSON.stringify({ filter, tagFilter, search, view, listSort }));
+      } catch {}
+    },
+    loadSprint() {
+      try {
+        const raw = localStorage.getItem(C.STORAGE_SPRINT);
+        if (raw) Object.assign(state.sprint, JSON.parse(raw));
+      } catch {}
+    },
+    saveSprint() {
+      try { localStorage.setItem(C.STORAGE_SPRINT, JSON.stringify(state.sprint)); } catch {}
+    },
     _migrate(data) {
-      if (!Array.isArray(data)) {
-        console.warn('[KanbanApp] Invalid storage shape, resetting');
-        return null;
-      }
-      return data.map((raw, idx) => ({
-        id:        typeof raw.id === 'string' ? raw.id : uid(),
-        title:     typeof raw.title === 'string' ? raw.title.slice(0, CONFIG.TITLE_MAX) : 'Без названия',
-        desc:      typeof raw.desc === 'string'  ? raw.desc.slice(0, CONFIG.DESC_MAX)   : '',
-        priority:  CONFIG.PRIORITIES.includes(raw.priority) ? raw.priority : 'low',
-        column:    CONFIG.COLUMNS.includes(raw.column)      ? raw.column   : 'todo',
-        createdAt: raw.createdAt ? raw.createdAt : new Date().toISOString(),
-        updatedAt: raw.updatedAt ?? null,
-        due:       typeof raw.due === 'string' ? raw.due : null,
-        order:     typeof raw.order === 'number' ? raw.order : idx,
+      if (!Array.isArray(data)) return null;
+      return data.map((r, i) => ({
+        id:        typeof r.id === 'string' ? r.id : uid(),
+        title:     String(r.title  ?? 'Без названия').slice(0, C.TITLE_MAX),
+        desc:      String(r.desc   ?? '').slice(0, C.DESC_MAX),
+        priority:  C.PRIORITIES.includes(r.priority) ? r.priority : 'low',
+        column:    C.COLS.includes(r.column) ? r.column : 'todo',
+        tags:      Array.isArray(r.tags) ? r.tags.map(String).slice(0, 5) : [],
+        createdAt: r.createdAt ?? new Date().toISOString(),
+        updatedAt: r.updatedAt ?? null,
+        due:       typeof r.due === 'string' ? r.due : null,
+        order:     typeof r.order === 'number' ? r.order : i,
       }));
     },
-
     exportJSON() {
-      const payload = JSON.stringify({ version: CONFIG.SCHEMA_VER, tasks: state.tasks }, null, 2);
-      const blob    = new Blob([payload], { type: 'application/json;charset=utf-8' });
-      const url     = URL.createObjectURL(blob);
-      const anchor  = document.createElement('a');
-      anchor.href     = url;
-      anchor.download = `kanban-${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-      URL.revokeObjectURL(url);
-      UI.showToast('↓', 'Данные экспортированы');
+      const blob = new Blob(
+        [JSON.stringify({ version: 4, exported: new Date().toISOString(), tasks: state.tasks }, null, 2)],
+        { type: 'application/json;charset=utf-8' }
+      );
+      const url = URL.createObjectURL(blob);
+      const a = Object.assign(document.createElement('a'), {
+        href: url, download: `kanban-${new Date().toISOString().slice(0,10)}.json`
+      });
+      document.body.appendChild(a); a.click();
+      document.body.removeChild(a); URL.revokeObjectURL(url);
+      Toast.show('↓', 'Данные экспортированы');
     },
-
     async importJSON(file) {
-      if (!file || file.type !== 'application/json') {
-        throw new Error('Только JSON файлы поддерживаются');
-      }
-      return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = ({ target }) => {
+      if (!file || file.type !== 'application/json') throw new Error('Только .json файлы');
+      return new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = ({ target }) => {
           try {
             const json = JSON.parse(target.result);
-            // Support both wrapped {version, tasks} and raw [] formats
-            const rawTasks = Array.isArray(json) ? json : json.tasks;
-            const migrated = this._migrate(rawTasks);
-            if (!migrated) throw new Error('Неверный формат данных');
-            resolve(migrated);
-          } catch (err) {
-            reject(new Error(`Ошибка импорта: ${err.message}`));
-          }
+            const raw  = Array.isArray(json) ? json : json.tasks;
+            const m = this._migrate(raw);
+            if (!m) throw new Error('Неверный формат');
+            res(m);
+          } catch (e) { rej(e); }
         };
-        reader.onerror = () => reject(new Error('Ошибка чтения файла'));
-        reader.readAsText(file, 'utf-8');
+        r.onerror = () => rej(new Error('Ошибка чтения'));
+        r.readAsText(file, 'utf-8');
       });
     },
   };
 
-  /* ════════════════════════════════════════════════════════════
-     COMMAND PATTERN — undo / redo
-  ════════════════════════════════════════════════════════════ */
-
-  /**
-   * Execute a command and push it to the undo stack.
-   * Clears redo stack (new action invalidates forward history).
-   * @param {{ execute: () => void, undo: () => void, label: string }} cmd
-   */
-  function execCmd(cmd) {
+  /* ════════════════════════════════════════
+     COMMAND PATTERN
+  ════════════════════════════════════════ */
+  function exec(cmd) {
     cmd.execute();
     state.undoStack.push(cmd);
     state.redoStack = [];
-    if (state.undoStack.length > CONFIG.UNDO_LIMIT) state.undoStack.shift();
-    _syncUndoButtons();
+    if (state.undoStack.length > C.UNDO_LIMIT) state.undoStack.shift();
+    _syncUndoUI();
   }
 
-  function undoCmd() {
+  const undo = () => {
     const cmd = state.undoStack.pop();
     if (!cmd) return;
     cmd.undo();
     state.redoStack.push(cmd);
-    _syncUndoButtons();
-    UI.showToast('↩', `Отменено: ${cmd.label}`);
-  }
+    _syncUndoUI();
+    Toast.show('↩', `Отменено: ${cmd.label}`);
+  };
 
-  function redoCmd() {
+  const redo = () => {
     const cmd = state.redoStack.pop();
     if (!cmd) return;
     cmd.execute();
     state.undoStack.push(cmd);
-    _syncUndoButtons();
-    UI.showToast('↪', `Повторено: ${cmd.label}`);
-  }
+    _syncUndoUI();
+    Toast.show('↪', `Повторено: ${cmd.label}`);
+  };
 
-  function _syncUndoButtons() {
-    const undo = document.getElementById('undoBtn');
-    const redo = document.getElementById('redoBtn');
-    if (undo) undo.disabled = state.undoStack.length === 0;
-    if (redo) redo.disabled = state.redoStack.length === 0;
-    if (undo) undo.title = state.undoStack.length
-      ? `Отмена: ${state.undoStack.at(-1).label} (Ctrl+Z)` : 'Нечего отменять';
-  }
+  const _syncUndoUI = () => {
+    const u = $('undoBtn'), r = $('redoBtn');
+    if (u) {
+      u.disabled = !state.undoStack.length;
+      u.title = state.undoStack.length
+        ? `Отменить: ${state.undoStack.at(-1).label} (Ctrl+Z)`
+        : 'Нечего отменять';
+    }
+    if (r) {
+      r.disabled = !state.redoStack.length;
+      r.title = state.redoStack.length ? `Повторить (Ctrl+Y)` : 'Нечего повторять';
+    }
+  };
 
-  /* ── Command factories ───────────────────────────────────── */
+  /* Commands */
+  const cmdAdd = task => ({
+    label: `Добавить «${task.title}»`,
+    execute() { state.tasks.push(task); Storage.saveTasks(); render(); },
+    undo()    { state.tasks = state.tasks.filter(t => t.id !== task.id); Storage.saveTasks(); render(); },
+  });
 
-  function cmdAdd(task) {
+  const cmdDelete = snapshot => ({
+    label: `Удалить «${snapshot.title}»`,
+    execute() { state.tasks = state.tasks.filter(t => t.id !== snapshot.id); Storage.saveTasks(); render(); },
+    undo()    { state.tasks.push(snapshot); Storage.saveTasks(); render(); },
+  });
+
+  const cmdMove = (id, from, to) => {
+    const get = () => state.tasks.find(t => t.id === id);
     return {
-      label: `Добавить "${task.title}"`,
-      execute() {
-        state.tasks.push(task);
-        Storage.save(state.tasks);
-        render();
-      },
-      undo() {
-        state.tasks = state.tasks.filter(t => t.id !== task.id);
-        Storage.save(state.tasks);
-        render();
-      },
+      label: `→ ${C.COL_LABELS[to]}`,
+      execute() { const t = get(); if (t) { t.column = to; t.updatedAt = new Date().toISOString(); } Storage.saveTasks(); render(); },
+      undo()    { const t = get(); if (t) { t.column = from; t.updatedAt = new Date().toISOString(); } Storage.saveTasks(); render(); },
     };
-  }
+  };
 
-  function cmdDelete(task) {
+  const cmdEdit = (id, old_, new_) => {
+    const get = () => state.tasks.find(t => t.id === id);
     return {
-      label: `Удалить "${task.title}"`,
-      execute() {
-        state.tasks = state.tasks.filter(t => t.id !== task.id);
-        Storage.save(state.tasks);
-        render();
-      },
-      undo() {
-        state.tasks.push(task);
-        Storage.save(state.tasks);
-        render();
-      },
+      label: `Изменить «${new_.title}»`,
+      execute() { const t = get(); if (t) Object.assign(t, new_, { updatedAt: new Date().toISOString() }); Storage.saveTasks(); render(); },
+      undo()    { const t = get(); if (t) Object.assign(t, old_, { updatedAt: new Date().toISOString() }); Storage.saveTasks(); render(); },
     };
-  }
+  };
 
-  function cmdMove(taskId, fromCol, toCol) {
-    const task = () => state.tasks.find(t => t.id === taskId);
+  const cmdBulkDelete = snapshots => {
+    const ids = new Set(snapshots.map(t => t.id));
     return {
-      label: `Переместить в ${CONFIG.COLUMN_LABELS[toCol]}`,
-      execute() {
-        const t = task();
-        if (t) { t.column = toCol; t.updatedAt = new Date().toISOString(); }
-        Storage.save(state.tasks);
-        render();
-      },
-      undo() {
-        const t = task();
-        if (t) { t.column = fromCol; t.updatedAt = new Date().toISOString(); }
-        Storage.save(state.tasks);
-        render();
-      },
+      label: `Очистить Done (${snapshots.length})`,
+      execute() { state.tasks = state.tasks.filter(t => !ids.has(t.id)); Storage.saveTasks(); render(); },
+      undo()    { state.tasks.push(...snapshots); Storage.saveTasks(); render(); },
     };
-  }
+  };
 
-  function cmdEdit(taskId, oldData, newData) {
-    const task = () => state.tasks.find(t => t.id === taskId);
-    return {
-      label: `Изменить "${newData.title}"`,
-      execute() {
-        const t = task();
-        if (t) Object.assign(t, newData, { updatedAt: new Date().toISOString() });
-        Storage.save(state.tasks);
-        render();
-      },
-      undo() {
-        const t = task();
-        if (t) Object.assign(t, oldData, { updatedAt: new Date().toISOString() });
-        Storage.save(state.tasks);
-        render();
-      },
-    };
-  }
-
-  function cmdBulkDelete(tasks) {
-    const ids = new Set(tasks.map(t => t.id));
-    return {
-      label: `Очистить Done (${tasks.length})`,
-      execute() {
-        state.tasks = state.tasks.filter(t => !ids.has(t.id));
-        Storage.save(state.tasks);
-        render();
-      },
-      undo() {
-        state.tasks.push(...tasks);
-        Storage.save(state.tasks);
-        render();
-      },
-    };
-  }
-
-  /* ════════════════════════════════════════════════════════════
-     RENDER — pure DOM construction, no state mutations
-  ════════════════════════════════════════════════════════════ */
-
-  function render() {
-    const { searchQuery, activeFilter } = state.ui;
-
-    // Compute visible tasks (filter + search)
-    const visible = state.tasks.filter(t => {
-      const matchFilter = activeFilter === 'all' || t.priority === activeFilter;
-      const q = searchQuery.toLowerCase();
-      const matchSearch = !q ||
-        t.title.toLowerCase().includes(q) ||
-        t.desc.toLowerCase().includes(q);
-      return matchFilter && matchSearch;
+  /* ════════════════════════════════════════
+     FILTER & VISIBLE TASKS
+  ════════════════════════════════════════ */
+  const getVisible = () => {
+    const { filter, tagFilter, search } = state.ui;
+    const q = search.toLowerCase().trim();
+    return state.tasks.filter(t => {
+      if (filter === 'overdue') {
+        const s = dueStatus(t.due);
+        if (!s || s.cls !== 'overdue') return false;
+      } else if (filter !== 'all' && C.PRIORITIES.includes(filter)) {
+        if (t.priority !== filter) return false;
+      }
+      if (tagFilter && !t.tags.includes(tagFilter)) return false;
+      if (q && !t.title.toLowerCase().includes(q) && !t.desc.toLowerCase().includes(q)) return false;
+      return true;
     });
+  };
 
-    // Update page-level counters
-    const totalEl = document.getElementById('totalTasks');
-    if (totalEl) {
-      const n = state.tasks.length;
-      totalEl.textContent = `${n} ${pluralTasks(n)}`;
+  /* ════════════════════════════════════════
+     RENDER — key-based reconciliation
+  ════════════════════════════════════════ */
+  function render() {
+    const visible = getVisible();
+
+    // Meta
+    const n = state.tasks.length;
+    const metaEl = $('totalTasks');
+    if (metaEl) metaEl.textContent = `${n} ${pluralTasks(n)}`;
+
+    if (state.ui.view === 'board') {
+      renderBoard(visible);
+    } else {
+      renderList(visible);
     }
 
-    const fragment = document.createDocumentFragment();
+    renderVelocity();
+    renderProgressBars();
+    renderDeadlineBanner();
+    renderTagFilters();
+    renderSprintProgress();
+    _syncUndoUI();
+  }
 
-    CONFIG.COLUMNS.forEach(col => {
-      const container = document.getElementById(`cards-${col}`);
-      if (!container) return;
+  /* Board */
+  function renderBoard(visible) {
+    C.COLS.forEach(col => {
+      const zone  = $(`cards-${col}`);
+      if (!zone) return;
 
-      const allInCol  = state.tasks.filter(t => t.column === col);
-      const showCards = visible.filter(t => t.column === col);
-      const isFiltered = searchQuery || activeFilter !== 'all';
+      const badge   = $(`badge-${col}`);
+      const allInCol = state.tasks.filter(t => t.column === col);
+      const show     = visible.filter(t => t.column === col);
 
-      // Badges & sidebar stats
-      _updateBadge(col, allInCol.length);
-      _updateSidebarStat(col, allInCol.length);
-
-      // Build cards via DocumentFragment for performance
-      const colFragment = document.createDocumentFragment();
-
-      if (showCards.length === 0) {
-        colFragment.appendChild(_buildEmptyState(isFiltered));
-      } else {
-        showCards.forEach((task, i) => {
-          const el = _buildCard(task);
-          el.style.animationDelay = `${i * 35}ms`;
-          colFragment.appendChild(el);
-        });
+      if (badge) {
+        badge.textContent = allInCol.length;
+        badge.style.color      = allInCol.length ? 'var(--text-primary)' : '';
+        badge.style.background = allInCol.length ? 'var(--bg-active)' : '';
       }
 
-      container.replaceChildren(colFragment);
-    });
+      // Key-based reconciliation
+      const existing = new Map([...zone.children].map(el => [el.dataset.id, el]));
+      const newIds   = new Set(show.map(t => t.id));
 
-    _updateProgressBars();
-    _updateSprintProgress();
-    _updatePageDate();
-  }
+      // Remove stale
+      existing.forEach((el, id) => { if (!newIds.has(id)) el.remove(); });
 
-  function _updateBadge(col, count) {
-    const badge = document.getElementById(`badge-${col}`);
-    if (!badge) return;
-    badge.textContent    = count;
-    badge.style.color      = count ? 'var(--text-primary)' : '';
-    badge.style.background = count ? 'var(--bg-active)'    : '';
-  }
+      if (show.length === 0) {
+        zone.replaceChildren(_buildEmptyState(state.ui.filter !== 'all' || !!state.ui.search));
+        return;
+      }
 
-  function _updateSidebarStat(col, count) {
-    const el = document.getElementById(`stat-${col}`);
-    if (el) el.textContent = count;
-  }
-
-  function _updateProgressBars() {
-    const total = state.tasks.length || 1;
-    CONFIG.COLUMNS.forEach(col => {
-      const n    = state.tasks.filter(t => t.column === col).length;
-      const fill = document.getElementById(`progress-${col}`);
-      if (fill) fill.style.width = `${Math.round((n / total) * 100)}%`;
-    });
-  }
-
-  function _updateSprintProgress() {
-    const total = state.tasks.length;
-    const done  = state.tasks.filter(t => t.column === 'done').length;
-    const pct   = total ? Math.round((done / total) * 100) : 0;
-    const bar   = document.getElementById('sprintProgress');
-    const label = document.getElementById('sprintPct');
-    if (bar)   bar.style.width   = `${pct}%`;
-    if (label) label.textContent = `${pct}%`;
-  }
-
-  function _updatePageDate() {
-    const el = document.getElementById('headerDate');
-    if (el && !el.dataset.set) {
-      el.textContent  = new Date().toLocaleDateString('ru-RU', {
-        weekday: 'long', day: 'numeric', month: 'long',
+      // Insert / reorder
+      show.forEach((task, i) => {
+        const el = existing.get(task.id);
+        if (!el) {
+          const card = _buildCard(task);
+          card.style.animationDelay = `${i * 30}ms`;
+          zone.appendChild(card);
+        } else {
+          _patchCard(el, task);
+          zone.appendChild(el); // reorder (append = move to end)
+        }
       });
-      el.dataset.set = '1';
-    }
+    });
   }
 
-  /* ── Card builder ───────────────────────────────────────── */
+  /* List */
+  function renderList(visible) {
+    const body = $('listBody');
+    if (!body) return;
 
+    const { key, dir } = state.ui.listSort;
+    const sorted = [...visible].sort((a, b) => {
+      let va = a[key] ?? '', vb = b[key] ?? '';
+      if (key === 'priority') {
+        const rank = { high: 3, medium: 2, low: 1 };
+        va = rank[va] ?? 0; vb = rank[vb] ?? 0;
+      }
+      if (key === 'column') {
+        const rank = { todo: 0, doing: 1, done: 2 };
+        va = rank[va] ?? 0; vb = rank[vb] ?? 0;
+      }
+      if (va < vb) return -1 * dir;
+      if (va > vb) return  1 * dir;
+      return 0;
+    });
+
+    const existing = new Map([...body.children].map(el => [el.dataset.id, el]));
+    const newIds   = new Set(sorted.map(t => t.id));
+    existing.forEach((el, id) => { if (!newIds.has(id)) el.remove(); });
+
+    sorted.forEach((task, i) => {
+      const el = existing.get(task.id);
+      if (!el) {
+        const row = _buildListRow(task);
+        row.style.animationDelay = `${i * 20}ms`;
+        body.appendChild(row);
+      } else {
+        _patchListRow(el, task);
+        body.appendChild(el);
+      }
+    });
+
+    if (sorted.length === 0) {
+      body.replaceChildren(_buildEmptyState(state.ui.filter !== 'all' || !!state.ui.search));
+    }
+
+    // Update sort arrows
+    $$('.list-sort-btn').forEach(btn => {
+      const isActive = btn.dataset.sort === key;
+      btn.classList.toggle('active', isActive);
+      const arrow = btn.querySelector('.sort-arrow');
+      if (arrow) arrow.textContent = isActive ? (dir === 1 ? '↑' : '↓') : '';
+    });
+  }
+
+  /* ── Card builder ─────────────────────────────── */
   function _buildCard(task) {
     const card = document.createElement('article');
-    card.className   = `card${task.column === 'done' ? ' done-card' : ''}`;
-    card.dataset.id  = task.id;
-    card.dataset.col = task.column;
-    card.draggable   = true;
-    card.setAttribute('role', 'listitem');
-    card.setAttribute('aria-label', task.title);
-
-    const due     = getDueStatus(task.due);
-    const dueHtml = due
-      ? `<span class="card__due card__due--${due.cls}" aria-label="Срок: ${due.label}">${sanitise(due.label)}</span>`
-      : '';
-
-    const editedHtml = task.updatedAt
-      ? `<span class="card__edited" title="Изменено ${formatDate(task.updatedAt)}">✎</span>`
-      : '';
-
-    // NOTE: data-action attributes are used by event delegation — NO inline onclick
-    card.innerHTML = `
-      <div class="card__top">
-        <span class="card__priority-chip card__priority-chip--${task.priority}">
-          ${sanitise(CONFIG.PRIORITY_LABELS[task.priority])}
-        </span>
-        <div style="display:flex;gap:4px;align-items:center">
-          ${editedHtml}
-          <span class="card__handle" aria-hidden="true">⋮⋮</span>
-        </div>
-      </div>
-      <p class="card__title">${sanitise(task.title)}</p>
-      ${task.desc ? `<p class="card__desc">${sanitise(task.desc)}</p>` : ''}
-      <div class="card__footer">
-        <div class="card__meta">
-          <span class="card__date">
-            <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
-              <rect x="1" y="1.5" width="9" height="8.5" rx="2" stroke="currentColor" stroke-width="1"/>
-              <path d="M3.5 1v1.5M7.5 1v1.5M1 4.5h9" stroke="currentColor" stroke-width="1" stroke-linecap="round"/>
-            </svg>
-            ${formatDate(task.createdAt)}
-          </span>
-          ${dueHtml}
-        </div>
-        <div class="card__actions" role="group" aria-label="Действия с задачей">
-          <button class="card__btn" data-action="move" data-id="${task.id}" data-col="${task.column}"
-            title="Переместить в следующую колонку" aria-label="Переместить задачу">
-            <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden="true">
-              <path d="M2 6.5h9M7 3l3.5 3.5L7 10" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-          </button>
-          <button class="card__btn card__btn--edit" data-action="edit" data-id="${task.id}"
-            title="Редактировать задачу" aria-label="Редактировать">
-            <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden="true">
-              <path d="M2 9.5L8.5 3l1.5 1.5L3.5 11H2V9.5z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
-              <path d="M7 4.5l1.5 1.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
-            </svg>
-          </button>
-          <button class="card__btn card__btn--delete" data-action="delete" data-id="${task.id}"
-            title="Удалить задачу" aria-label="Удалить">
-            <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden="true">
-              <path d="M3 3l7 7M10 3l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
-            </svg>
-          </button>
-        </div>
-      </div>
-    `;
-
+    _fillCard(card, task);
     card.addEventListener('dragstart', _onDragStart);
     card.addEventListener('dragend',   _onDragEnd);
-
     return card;
   }
 
-  function _buildEmptyState(isFiltered) {
-    const div = document.createElement('div');
-    div.className = 'empty-state';
-    div.setAttribute('aria-live', 'polite');
-    div.innerHTML = `
-      <div class="empty-state__icon" aria-hidden="true">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-          <rect x="2" y="2" width="12" height="12" rx="3" stroke="currentColor" stroke-width="1.2"/>
-          <path d="M5 8h6M5 5.5h3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
-        </svg>
+  function _fillCard(card, task) {
+    const due   = dueStatus(task.due);
+    const isOvr = due?.cls === 'overdue';
+    const isDone = task.column === 'done';
+
+    card.className = [
+      'card',
+      isDone  ? 'card--done'    : '',
+      isOvr   ? 'card--overdue' : '',
+    ].filter(Boolean).join(' ');
+
+    card.dataset.id  = task.id;
+    card.dataset.col = task.column;
+    card.draggable   = true;
+    card.tabIndex    = 0;
+    card.setAttribute('role', 'listitem');
+    card.setAttribute('aria-label', task.title);
+
+    const tagsHtml = task.tags.length
+      ? `<div class="card__tags">${task.tags.map(t =>
+          `<span class="card__tag" style="${tagStyle(t)}">${esc(t)}</span>`).join('')}</div>`
+      : '';
+
+    const dueHtml = due
+      ? `<span class="card__due card__due--${due.cls}">${esc(due.label)}</span>`
+      : '';
+
+    card.innerHTML = `
+      <div class="card__top">
+        <span class="card__chip card__chip--${task.priority}">${esc(C.P_LABELS[task.priority])}</span>
+        <span class="card__handle" aria-hidden="true">⋮⋮</span>
       </div>
-      <p class="empty-state__title">${isFiltered ? 'Ничего не найдено' : 'Нет задач'}</p>
-      <p class="empty-state__sub">${isFiltered ? 'Попробуйте другой фильтр или запрос' : 'Нажмите + чтобы добавить'}</p>
-    `;
-    return div;
+      <p class="card__title">${esc(task.title)}</p>
+      ${task.desc ? `<p class="card__desc">${esc(task.desc)}</p>` : ''}
+      ${tagsHtml}
+      <div class="card__foot">
+        <div class="card__meta">
+          <span class="card__date">
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+              <rect x="1" y="1.5" width="8" height="7.5" rx="1.5" stroke="currentColor" stroke-width="1"/>
+              <path d="M3 1v1.5M7 1v1.5M1 4h8" stroke="currentColor" stroke-width="1" stroke-linecap="round"/>
+            </svg>
+            ${fmtDate(task.createdAt)}
+          </span>
+          ${dueHtml}
+        </div>
+        <div class="card__actions" role="group" aria-label="Действия">
+          <button class="card__btn card__btn--move" data-action="move" data-id="${task.id}" data-col="${task.column}"
+            title="В следующую колонку" aria-label="Переместить">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M1.5 6h9M7 2.5l3.5 3.5L7 9.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button class="card__btn card__btn--edit" data-action="edit" data-id="${task.id}"
+            title="Редактировать" aria-label="Редактировать">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M1.5 9l5.5-5.5 1.5 1.5L3 10.5H1.5V9z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/>
+              <path d="M6.5 4l1.5 1.5" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <button class="card__btn card__btn--delete" data-action="delete" data-id="${task.id}"
+            title="Удалить" aria-label="Удалить">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>`;
   }
 
-  /* ════════════════════════════════════════════════════════════
-     EVENT DELEGATION — one listener on the board
-  ════════════════════════════════════════════════════════════ */
+  function _patchCard(el, task) {
+    // Only re-fill if data changed (compare key fields)
+    const old = el._taskCache;
+    const changed = !old ||
+      old.title !== task.title || old.desc !== task.desc ||
+      old.priority !== task.priority || old.column !== task.column ||
+      old.due !== task.due || old.updatedAt !== task.updatedAt ||
+      JSON.stringify(old.tags) !== JSON.stringify(task.tags);
 
-  function _setupBoardDelegation() {
-    const board = document.getElementById('board');
-    if (!board) return;
+    if (changed) {
+      _fillCard(el, task);
+      // Re-attach drag listeners (innerHTML wipes them)
+      el.addEventListener('dragstart', _onDragStart);
+      el.addEventListener('dragend',   _onDragEnd);
+    }
+    el._taskCache = { ...task };
+  }
 
-    board.addEventListener('click', e => {
-      const btn = e.target.closest('[data-action]');
-      if (!btn) return;
+  /* ── List row builder ─────────────────── */
+  function _buildListRow(task) {
+    const row = document.createElement('div');
+    _fillListRow(row, task);
+    return row;
+  }
 
-      const { action, id, col } = btn.dataset;
+  function _fillListRow(row, task) {
+    const due = dueStatus(task.due);
+    row.className = 'list-row';
+    row.dataset.id = task.id;
+    row.setAttribute('role', 'listitem');
+    row.innerHTML = `
+      <div class="list-row__title ${task.column === 'done' ? 'done' : ''}">
+        <span class="column__dot column__dot--${task.column}" aria-hidden="true" style="flex-shrink:0"></span>
+        ${esc(task.title)}
+      </div>
+      <div class="list-row__status">
+        <span style="font-size:12px;color:var(--text-secondary)">${esc(C.COL_LABELS[task.column])}</span>
+      </div>
+      <div class="list-row__priority">
+        <span class="card__chip card__chip--${task.priority}" style="font-size:10px">${esc(C.P_LABELS[task.priority])}</span>
+      </div>
+      <div class="list-row__due">
+        ${due ? `<span class="card__due card__due--${due.cls}">${esc(due.label)}</span>` : '<span style="color:var(--text-muted)">—</span>'}
+      </div>
+      <div class="list-row__actions">
+        <button class="card__btn card__btn--edit" data-action="edit" data-id="${task.id}" aria-label="Редактировать">
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M1.5 9l5.5-5.5 1.5 1.5L3 10.5H1.5V9z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/><path d="M6.5 4l1.5 1.5" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
+        </button>
+        <button class="card__btn card__btn--delete" data-action="delete" data-id="${task.id}" aria-label="Удалить">
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        </button>
+      </div>`;
+  }
 
-      switch (action) {
-        case 'delete': _handleDelete(id);       break;
-        case 'edit':   _openEditModal(id);       break;
-        case 'move':   _handleCycleMove(id, col); break;
-      }
+  function _patchListRow(el, task) {
+    const old = el._taskCache;
+    if (!old || old.title !== task.title || old.column !== task.column ||
+        old.priority !== task.priority || old.due !== task.due) {
+      _fillListRow(el, task);
+    }
+    el._taskCache = { ...task };
+  }
+
+  function _buildEmptyState(filtered) {
+    const d = document.createElement('div');
+    d.className = 'empty-state';
+    d.innerHTML = `
+      <div class="empty-state__icon" aria-hidden="true">
+        <svg width="15" height="15" viewBox="0 0 15 15" fill="none">
+          <rect x="2" y="2" width="11" height="11" rx="2.5" stroke="currentColor" stroke-width="1.2"/>
+          <path d="M4.5 7.5h6M4.5 5h4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <p class="empty-state__title">${filtered ? 'Ничего не найдено' : 'Нет задач'}</p>
+      <p class="empty-state__sub">${filtered ? 'Измените фильтр или поисковый запрос' : 'Нажмите + чтобы добавить'}</p>`;
+    return d;
+  }
+
+  /* ── Sidebar metrics ──────────────────── */
+  function renderVelocity() {
+    const today = new Date().toISOString().slice(0, 10);
+    const todayDone = state.tasks.filter(t =>
+      t.column === 'done' && t.updatedAt && t.updatedAt.slice(0, 10) === today
+    ).length;
+    const sprintDone = state.tasks.filter(t => t.column === 'done').length;
+    const overdue = state.tasks.filter(t => {
+      const s = dueStatus(t.due);
+      return s?.cls === 'overdue' && t.column !== 'done';
+    }).length;
+
+    const vel = $('velToday'); if (vel) vel.textContent = todayDone;
+    const vs  = $('velSprint'); if (vs)  vs.textContent  = sprintDone;
+    const vo  = $('velOverdue'); if (vo) vo.textContent  = overdue;
+  }
+
+  function renderProgressBars() {
+    const total = state.tasks.length || 1;
+    C.COLS.forEach(col => {
+      const n  = state.tasks.filter(t => t.column === col).length;
+      const el = $(`bar-${col}`);
+      if (el) el.style.width = `${Math.round((n / total) * 100)}%`;
     });
   }
 
-  /* ════════════════════════════════════════════════════════════
-     TASK OPERATIONS
-  ════════════════════════════════════════════════════════════ */
-
-  function _handleDelete(id) {
-    const task = state.tasks.find(t => t.id === id);
-    if (!task) return;
-    execCmd(cmdDelete({ ...task })); // spread: preserve snapshot for undo
-    UI.showToast('✕', 'Задача удалена · Ctrl+Z отменяет');
+  function renderSprintProgress() {
+    const total = state.tasks.length;
+    const done  = state.tasks.filter(t => t.column === 'done').length;
+    const pct   = total ? Math.round((done / total) * 100) : 0;
+    const fill  = $('sprintProgress');
+    const label = $('sprintPct');
+    if (fill) {
+      fill.style.width = `${pct}%`;
+      // Dynamic colour: red→amber→blue→green
+      const color = pct < 30 ? 'var(--p-high)'
+        : pct < 60 ? 'var(--p-med)'
+        : pct < 90 ? 'var(--accent)'
+        : 'var(--col-done)';
+      fill.style.background = color;
+    }
+    if (label) {
+      label.textContent = `${pct}%`;
+      label.style.color = pct === 100 ? 'var(--col-done)' : '';
+    }
   }
 
-  function _handleCycleMove(id, currentCol) {
-    const order = CONFIG.COLUMNS;
-    const next  = order[(order.indexOf(currentCol) + 1) % order.length];
-    execCmd(cmdMove(id, currentCol, next));
-    UI.showToast('→', `Перемещено в ${CONFIG.COLUMN_LABELS[next]}`);
+  function renderDeadlineBanner() {
+    const overdue = state.tasks.filter(t => {
+      const s = dueStatus(t.due);
+      return s?.cls === 'overdue' && t.column !== 'done';
+    });
+    const banner  = $('deadlineBanner');
+    const textEl  = $('deadlineBannerText');
+    if (!banner || !textEl) return;
+
+    if (overdue.length > 0 && !state.ui.deadlineBannerClosed) {
+      textEl.textContent = `${overdue.length} ${pluralTasks(overdue.length)} просрочено`;
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+    }
   }
 
-  /* ── Add task ───────────────────────────────────────────── */
+  function renderTagFilters() {
+    // Collect all tags in use
+    const allTags = [...new Set(state.tasks.flatMap(t => t.tags))].sort();
+    const list = $('tagFilterList');
+    if (!list) return;
 
-  function addTask() {
-    const title = _el('taskTitle').value.trim();
-    const desc  = _el('taskDesc').value.trim();
-
-    const { valid, errors } = Validator.task({ title, desc });
-
-    if (!valid) {
-      _showFieldErrors(errors);
+    if (allTags.length === 0) {
+      list.innerHTML = '<span style="font-size:12px;color:var(--text-muted)">Нет тегов</span>';
       return;
     }
 
-    const priority = document.querySelector('.prio-chip.active')?.dataset.priority ?? 'low';
-    const due      = _el('taskDue').value || null;
-
-    const task = {
-      id:        uid(),
-      title,
-      desc,
-      priority,
-      column:    state.ui.activeColumn,
-      createdAt: new Date().toISOString(),
-      updatedAt: null,
-      due,
-      order:     state.tasks.length,
-    };
-
-    execCmd(cmdAdd(task));
-    closeModal();
-    _announce(`Задача "${task.title}" добавлена`);
-    UI.showToast('✦', 'Задача создана');
+    list.innerHTML = allTags.map(tag => `
+      <button class="tag-filter-btn ${state.ui.tagFilter === tag ? 'active' : ''}"
+        style="${tagStyle(tag)}" data-tag="${esc(tag)}" aria-pressed="${state.ui.tagFilter === tag}">
+        ${esc(tag)}
+      </button>`).join('');
   }
 
-  /* ── Edit task ──────────────────────────────────────────── */
-
-  function _openEditModal(id) {
-    const task = state.tasks.find(t => t.id === id);
-    if (!task) return;
-
-    state.ui.editingTaskId = id;
-
-    // Re-use the same modal, switch to edit mode
-    _el('taskTitle').value = task.title;
-    _el('taskDesc').value  = task.desc;
-    _el('taskDue').value   = task.due ?? '';
-
-    document.querySelectorAll('.prio-chip').forEach(b => {
-      b.classList.toggle('active', b.dataset.priority === task.priority);
-    });
-
-    _el('modalColIndicator').style.background = CONFIG.COLUMN_COLORS[task.column];
-    _el('modalTitle').textContent = `Редактировать задачу`;
-    _el('modalSubmitBtn').textContent = 'Сохранить';
-
-    _openModalOverlay(task.column);
-  }
-
-  function _saveEdit() {
-    const id    = state.ui.editingTaskId;
-    const task  = state.tasks.find(t => t.id === id);
-    if (!task) return;
-
-    const title = _el('taskTitle').value.trim();
-    const desc  = _el('taskDesc').value.trim();
-
-    const { valid, errors } = Validator.task({ title, desc });
-    if (!valid) { _showFieldErrors(errors); return; }
-
-    const priority = document.querySelector('.prio-chip.active')?.dataset.priority ?? task.priority;
-    const due      = _el('taskDue').value || null;
-
-    const oldData = { title: task.title, desc: task.desc, priority: task.priority, due: task.due };
-    const newData = { title, desc, priority, due };
-
-    execCmd(cmdEdit(id, oldData, newData));
-    closeModal();
-    UI.showToast('✎', 'Задача обновлена');
-  }
-
-  /* ── Clear Done ─────────────────────────────────────────── */
-
-  function clearDone() {
-    const doneTasks = state.tasks.filter(t => t.column === 'done');
-    if (doneTasks.length === 0) { UI.showToast('○', 'Done уже пуст'); return; }
-    execCmd(cmdBulkDelete(doneTasks.map(t => ({ ...t })))); // snapshots for undo
-    UI.showToast('✓', `Удалено ${doneTasks.length} ${pluralTasks(doneTasks.length)} · Ctrl+Z отменяет`);
-  }
-
-  /* ── Validation UI ──────────────────────────────────────── */
-
-  function _showFieldErrors(errors) {
-    _clearFieldErrors();
-    for (const [field, message] of Object.entries(errors)) {
-      const input = _el(`task${field.charAt(0).toUpperCase() + field.slice(1)}`);
-      if (!input) continue;
-      input.classList.add('input--error');
-      input.setAttribute('aria-invalid', 'true');
-      const errEl = document.createElement('p');
-      errEl.className = 'field-error';
-      errEl.textContent = message;
-      errEl.id = `${field}-error`;
-      input.setAttribute('aria-describedby', errEl.id);
-      input.insertAdjacentElement('afterend', errEl);
-      if (Object.keys(errors)[0] === field) input.focus();
-    }
-  }
-
-  function _clearFieldErrors() {
-    document.querySelectorAll('.field-error').forEach(el => el.remove());
-    document.querySelectorAll('.input--error').forEach(el => {
-      el.classList.remove('input--error');
-      el.removeAttribute('aria-invalid');
-      el.removeAttribute('aria-describedby');
-    });
-  }
-
-  /* ════════════════════════════════════════════════════════════
+  /* ════════════════════════════════════════
      DRAG & DROP
-  ════════════════════════════════════════════════════════════ */
-
+  ════════════════════════════════════════ */
   function _onDragStart(e) {
-    state.ui.draggedId = e.currentTarget.dataset.id;
-    e.currentTarget.classList.add('dragging');
+    const card = e.currentTarget;
+    state.ui.dragId = card.dataset.id;
+    card.classList.add('dragging');
     e.dataTransfer.effectAllowed = 'move';
-    e.dataTransfer.setData('text/plain', state.ui.draggedId);
+    e.dataTransfer.setData('text/plain', state.ui.dragId);
+
+    // Custom ghost
+    const ghost = $('dragGhost');
+    const task  = state.tasks.find(t => t.id === state.ui.dragId);
+    if (ghost && task) {
+      ghost.textContent = task.title;
+      ghost.classList.add('visible');
+      e.dataTransfer.setDragImage(ghost, 20, 20);
+    }
   }
 
   function _onDragEnd(e) {
     e.currentTarget.classList.remove('dragging');
-    state.ui.draggedId = null;
-    document.querySelectorAll('.column__cards').forEach(z => z.classList.remove('drag-over-zone'));
-    document.querySelectorAll('.column').forEach(c => c.classList.remove('drag-over'));
+    state.ui.dragId = null;
+    const ghost = $('dragGhost');
+    if (ghost) ghost.classList.remove('visible');
+    $$('.column__cards').forEach(z => z.classList.remove('drag-over'));
+    $$('.column').forEach(c => c.classList.remove('drag-target'));
   }
 
-  function handleDragOver(e) {
+  const handleDragOver = e => {
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
-    e.currentTarget.classList.add('drag-over-zone');
-    e.currentTarget.closest('.column')?.classList.add('drag-over');
-  }
+    e.currentTarget.classList.add('drag-over');
+    e.currentTarget.closest('.column')?.classList.add('drag-target');
+  };
 
-  function handleDragLeave(e) {
+  const handleDragLeave = e => {
     if (!e.currentTarget.contains(e.relatedTarget)) {
-      e.currentTarget.classList.remove('drag-over-zone');
-      e.currentTarget.closest('.column')?.classList.remove('drag-over');
+      e.currentTarget.classList.remove('drag-over');
+      e.currentTarget.closest('.column')?.classList.remove('drag-target');
     }
-  }
+  };
 
-  function handleDrop(e, targetCol) {
+  const handleDrop = (e, col) => {
     e.preventDefault();
-    e.currentTarget.classList.remove('drag-over-zone');
-    e.currentTarget.closest('.column')?.classList.remove('drag-over');
-
-    const { draggedId } = state.ui;
-    if (!draggedId) return;
-
-    const task = state.tasks.find(t => t.id === draggedId);
-    if (task && task.column !== targetCol) {
-      execCmd(cmdMove(draggedId, task.column, targetCol));
+    e.currentTarget.classList.remove('drag-over');
+    e.currentTarget.closest('.column')?.classList.remove('drag-target');
+    const { dragId } = state.ui;
+    if (!dragId) return;
+    const task = state.tasks.find(t => t.id === dragId);
+    if (task && task.column !== col) {
+      exec(cmdMove(dragId, task.column, col));
     }
+  };
+
+  /* Expose for HTML ondragover etc */
+  const _bindDragZones = () => {
+    C.COLS.forEach(col => {
+      const zone = $(`cards-${col}`);
+      if (!zone) return;
+      zone.addEventListener('dragover',   e => handleDragOver(e));
+      zone.addEventListener('dragleave',  e => handleDragLeave(e));
+      zone.addEventListener('drop',       e => handleDrop(e, col));
+    });
+  };
+
+  /* ════════════════════════════════════════
+     EVENT DELEGATION
+  ════════════════════════════════════════ */
+  function _setupDelegation() {
+    // Board + list shared actions
+    document.getElementById('boardView')?.addEventListener('click', _handleBoardClick);
+    document.getElementById('listView')?.addEventListener('click', _handleBoardClick);
+
+    // Filter sidebar
+    $('filterList')?.addEventListener('click', e => {
+      const btn = e.target.closest('.filter-item');
+      if (!btn) return;
+      state.ui.filter   = btn.dataset.filter;
+      state.ui.tagFilter = null;
+      $$('.filter-item').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      Storage.saveUI();
+      _syncURL();
+      render();
+    });
+
+    // Tag filters
+    $('tagFilterList')?.addEventListener('click', e => {
+      const btn = e.target.closest('.tag-filter-btn');
+      if (!btn) return;
+      const tag = btn.dataset.tag;
+      state.ui.tagFilter = state.ui.tagFilter === tag ? null : tag;
+      Storage.saveUI();
+      render();
+    });
+
+    // List sort
+    document.getElementById('listView')?.addEventListener('click', e => {
+      const btn = e.target.closest('.list-sort-btn');
+      if (!btn) return;
+      const key = btn.dataset.sort;
+      if (state.ui.listSort.key === key) {
+        state.ui.listSort.dir *= -1;
+      } else {
+        state.ui.listSort = { key, dir: 1 };
+      }
+      render();
+    });
+
+    // View toggle
+    $$('.view-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const view = btn.dataset.view;
+        state.ui.view = view;
+        $$('.view-btn').forEach(b => {
+          b.classList.toggle('active', b.dataset.view === view);
+          b.setAttribute('aria-pressed', b.dataset.view === view);
+        });
+        $('boardView').hidden = view !== 'board';
+        $('listView').hidden  = view !== 'list';
+        Storage.saveUI();
+        _syncURL();
+        render();
+      });
+    });
+
+    // Column + headers
+    $$('.column__add').forEach(btn => {
+      btn.addEventListener('click', () => openModal(btn.dataset.column));
+    });
+
+    // Deadline banner
+    $('deadlineBannerClose')?.addEventListener('click', () => {
+      state.ui.deadlineBannerClosed = true;
+      $('deadlineBanner').hidden = true;
+    });
+    $('deadlineFilterBtn')?.addEventListener('click', () => {
+      state.ui.filter = 'overdue';
+      state.ui.deadlineBannerClosed = true;
+      $$('.filter-item').forEach(b => b.classList.toggle('active', b.dataset.filter === 'overdue'));
+      $('deadlineBanner').hidden = true;
+      render();
+    });
   }
 
-  /* ════════════════════════════════════════════════════════════
+  function _handleBoardClick(e) {
+    const btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    const { action, id, col } = btn.dataset;
+    if (action === 'delete') _confirmDelete(id);
+    if (action === 'edit')   openModal(null, id);
+    if (action === 'move')   _cycleMove(id, col);
+  }
+
+  const _cycleMove = (id, curCol) => {
+    const next = C.COLS[(C.COLS.indexOf(curCol) + 1) % C.COLS.length];
+    exec(cmdMove(id, curCol, next));
+    Toast.show('→', `Перемещено: ${C.COL_LABELS[next]}`);
+    announce(`Задача перемещена в ${C.COL_LABELS[next]}`);
+  };
+
+  /* ════════════════════════════════════════
+     INLINE EDITING (double-click on title)
+  ════════════════════════════════════════ */
+  function _setupInlineEdit() {
+    document.addEventListener('dblclick', e => {
+      const title = e.target.closest('.card__title');
+      if (!title) return;
+      const card  = title.closest('.card');
+      if (!card) return;
+      const id    = card.dataset.id;
+      const task  = state.tasks.find(t => t.id === id);
+      if (!task) return;
+
+      title.contentEditable = 'true';
+      title.focus();
+      // Place cursor at end
+      const range = document.createRange();
+      range.selectNodeContents(title);
+      range.collapse(false);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+
+      const finish = (save) => {
+        title.contentEditable = 'false';
+        const newTitle = title.textContent.trim();
+        if (save && newTitle && newTitle !== task.title && newTitle.length >= C.TITLE_MIN) {
+          const snapshot = { ...task };
+          exec(cmdEdit(id, snapshot, { ...snapshot, title: newTitle }));
+        } else {
+          title.textContent = task.title; // revert
+        }
+        title.removeEventListener('blur',    onBlur);
+        title.removeEventListener('keydown', onKey);
+      };
+
+      const onBlur = () => finish(true);
+      const onKey  = e => {
+        if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+        if (e.key === 'Escape') finish(false);
+      };
+
+      title.addEventListener('blur',    onBlur,  { once: true });
+      title.addEventListener('keydown', onKey);
+    });
+  }
+
+  /* ════════════════════════════════════════
+     KEYBOARD NAVIGATION ON CARDS
+  ════════════════════════════════════════ */
+  function _setupKeyNav() {
+    document.addEventListener('keydown', e => {
+      const card = document.activeElement?.closest?.('.card');
+      if (!card) return;
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const cards = [...card.closest('.column__cards').querySelectorAll('.card')];
+        const idx   = cards.indexOf(card);
+        const next  = cards[idx + (e.key === 'ArrowDown' ? 1 : -1)];
+        next?.focus();
+      }
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const cols  = C.COLS;
+        const curCol = card.dataset.col;
+        const ci    = cols.indexOf(curCol) + (e.key === 'ArrowRight' ? 1 : -1);
+        if (ci < 0 || ci >= cols.length) return;
+        const zone  = $(`cards-${cols[ci]}`);
+        const first = zone?.querySelector('.card');
+        first?.focus();
+      }
+      if (e.key === ' ') {
+        e.preventDefault();
+        const id = card.dataset.id;
+        const col = card.dataset.col;
+        _cycleMove(id, col);
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (e.key === 'Backspace') e.preventDefault();
+        _confirmDelete(card.dataset.id);
+      }
+    });
+  }
+
+  /* ════════════════════════════════════════
      MODAL
-  ════════════════════════════════════════════════════════════ */
+  ════════════════════════════════════════ */
+  const COL_COL = { todo: 'var(--col-todo)', doing: 'var(--col-doing)', done: 'var(--col-done)' };
+  let _modalTags = [];
 
-  function openModal(column) {
-    state.ui.editingTaskId = null; // ensure add mode
+  function openModal(column, editId = null) {
+    state.ui.editingId = editId;
+    _modalTags = [];
+    _clearErrors();
 
-    _el('taskTitle').value = '';
-    _el('taskDesc').value  = '';
-    _el('taskDue').value   = '';
-    _clearFieldErrors();
+    const task = editId ? state.tasks.find(t => t.id === editId) : null;
+    const col  = task?.column ?? column ?? 'todo';
 
-    document.querySelectorAll('.prio-chip').forEach(b => b.classList.remove('active'));
-    document.querySelector('.prio-chip--low')?.classList.add('active');
+    // Set column indicator
+    $('modalColDot').style.background = COL_COL[col] ?? COL_COL.todo;
+    $('modalTitle').textContent = task ? 'Редактировать задачу' : `Новая задача · ${C.COL_LABELS[col]}`;
+    $('modalSubmit').textContent = task ? 'Сохранить' : 'Создать';
 
-    _el('modalColIndicator').style.background = CONFIG.COLUMN_COLORS[column];
-    _el('modalTitle').textContent = `Новая задача · ${CONFIG.COLUMN_LABELS[column]}`;
-    _el('modalSubmitBtn').textContent = 'Создать задачу';
+    // Populate form
+    $('taskTitle').value = task?.title  ?? '';
+    $('taskDesc').value  = task?.desc   ?? '';
+    $('taskDue').value   = task?.due    ?? '';
+    _updateCharCount();
 
-    state.ui.activeColumn = column;
-    _openModalOverlay(column);
-  }
+    // Priority
+    $$('.prio-btn').forEach(b => {
+      const active = b.dataset.priority === (task?.priority ?? 'low');
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', active);
+    });
 
-  function _openModalOverlay(column) {
-    _el('modalOverlay').classList.add('open');
-    _el('modalOverlay').setAttribute('aria-hidden', 'false');
-    setTimeout(() => _el('taskTitle')?.focus(), 220);
+    // Tags
+    _modalTags = [...(task?.tags ?? [])];
+    _renderTagChips();
+
+    state.ui.activeCol = col;
+    $('modalOverlay').classList.add('open');
+    $('modalOverlay').setAttribute('aria-hidden', 'false');
+    setTimeout(() => $('taskTitle')?.focus(), 200);
     document.addEventListener('keydown', _onModalKey);
   }
 
-  function closeModal() {
-    _el('modalOverlay').classList.remove('open');
-    _el('modalOverlay').setAttribute('aria-hidden', 'true');
-    state.ui.editingTaskId = null;
-    _clearFieldErrors();
+  const closeModal = () => {
+    $('modalOverlay').classList.remove('open');
+    $('modalOverlay').setAttribute('aria-hidden', 'true');
+    state.ui.editingId = null;
+    _modalTags = [];
+    _clearErrors();
     document.removeEventListener('keydown', _onModalKey);
-  }
+  };
 
-  function closeModalOnOverlay(e) {
-    if (e.target === _el('modalOverlay')) closeModal();
-  }
-
-  function _onModalKey(e) {
+  const _onModalKey = e => {
     if (e.key === 'Escape') closeModal();
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) _handleModalSubmit();
-  }
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) _submitModal();
+  };
 
-  function _handleModalSubmit() {
-    if (state.ui.editingTaskId) {
-      _saveEdit();
-    } else {
-      addTask();
+  function _submitModal() {
+    const title = $('taskTitle').value.trim();
+    const desc  = $('taskDesc').value.trim();
+    _clearErrors();
+
+    let ok = true;
+    if (!title || title.length < C.TITLE_MIN) {
+      _showError('taskTitle', title.length === 0 ? 'Название обязательно' : `Минимум ${C.TITLE_MIN} символа`);
+      ok = false;
     }
+    if (!ok) return;
+
+    const priority = document.querySelector('.prio-btn.active')?.dataset.priority ?? 'low';
+    const due      = $('taskDue').value || null;
+
+    if (state.ui.editingId) {
+      const task = state.tasks.find(t => t.id === state.ui.editingId);
+      if (!task) return;
+      exec(cmdEdit(state.ui.editingId, { ...task }, { ...task, title, desc, priority, due, tags: [..._modalTags] }));
+      Toast.show('✎', 'Задача обновлена');
+    } else {
+      exec(cmdAdd({
+        id: uid(), title, desc, priority, tags: [..._modalTags],
+        column: state.ui.activeCol,
+        createdAt: new Date().toISOString(), updatedAt: null, due, order: state.tasks.length,
+      }));
+      Toast.show('✦', 'Задача создана');
+      announce(`Задача «${title}» добавлена`);
+    }
+    closeModal();
   }
 
-  function selectPriority(btn) {
-    document.querySelectorAll('.prio-chip').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-  }
+  const _showError = (inputId, msg) => {
+    const input = $(inputId);
+    if (!input) return;
+    input.classList.add('error');
+    const err = document.createElement('p');
+    err.className = 'field-error';
+    err.id = `${inputId}-err`;
+    err.textContent = msg;
+    input.setAttribute('aria-describedby', err.id);
+    input.insertAdjacentElement('afterend', err);
+    input.focus();
+  };
 
-  /* ════════════════════════════════════════════════════════════
-     SEARCH & FILTER
-  ════════════════════════════════════════════════════════════ */
+  const _clearErrors = () => {
+    $$('.field-error').forEach(e => e.remove());
+    $$('.error').forEach(e => { e.classList.remove('error'); e.removeAttribute('aria-describedby'); });
+  };
 
+  /* Tag editor in modal */
+  const _renderTagChips = () => {
+    const chips = $('tagChips');
+    if (!chips) return;
+    chips.innerHTML = _modalTags.map(t => `
+      <span class="tag-chip" style="${tagStyle(t)}">
+        ${esc(t)}
+        <button class="tag-chip__remove" data-tag="${esc(t)}" aria-label="Убрать тег ${esc(t)}">×</button>
+      </span>`).join('');
+  };
+
+  const _setupTagEditor = () => {
+    const input = $('tagInput');
+    if (!input) return;
+
+    input.addEventListener('keydown', e => {
+      if ((e.key === 'Enter' || e.key === ',') && input.value.trim()) {
+        e.preventDefault();
+        _addModalTag(input.value.trim());
+        input.value = '';
+      }
+      if (e.key === 'Backspace' && !input.value && _modalTags.length) {
+        _modalTags.pop();
+        _renderTagChips();
+      }
+    });
+
+    $('tagChips')?.addEventListener('click', e => {
+      const btn = e.target.closest('.tag-chip__remove');
+      if (!btn) return;
+      _modalTags = _modalTags.filter(t => t !== btn.dataset.tag);
+      _renderTagChips();
+    });
+
+    $('tagSuggestions')?.addEventListener('click', e => {
+      const btn = e.target.closest('.tag-suggestion');
+      if (!btn) return;
+      _addModalTag(btn.dataset.tag);
+    });
+  };
+
+  const _addModalTag = tag => {
+    const clean = tag.toLowerCase().replace(/[^a-zа-яёa-z0-9-]/gi, '').slice(0, 20);
+    if (!clean || _modalTags.includes(clean) || _modalTags.length >= 5) return;
+    _modalTags.push(clean);
+    _renderTagChips();
+  };
+
+  /* Char counter */
+  const _updateCharCount = () => {
+    const ta  = $('taskDesc');
+    const cnt = $('charCount');
+    if (!ta || !cnt) return;
+    const len = ta.value.length;
+    cnt.textContent = len > 0 ? `${len}/${C.DESC_MAX}` : '';
+    cnt.className   = `char-count${len > C.DESC_MAX * 0.85 ? ' warn' : ''}${len >= C.DESC_MAX ? ' over' : ''}`;
+  };
+
+  /* Priority selection */
+  const _setupPrioGroup = () => {
+    $$('.prio-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        $$('.prio-btn').forEach(b => { b.classList.remove('active'); b.setAttribute('aria-pressed', 'false'); });
+        btn.classList.add('active');
+        btn.setAttribute('aria-pressed', 'true');
+      });
+    });
+  };
+
+  /* ════════════════════════════════════════
+     CONFIRM DIALOG
+  ════════════════════════════════════════ */
+  let _confirmCallback = null;
+
+  const _confirmDelete = id => {
+    const task = state.tasks.find(t => t.id === id);
+    if (!task) return;
+    $('confirmMsg').textContent = `Удалить задачу «${task.title}»? Это действие можно отменить через Ctrl+Z.`;
+    $('confirmOverlay').classList.add('open');
+    $('confirmOverlay').setAttribute('aria-hidden', 'false');
+    $('confirmOk').focus();
+    _confirmCallback = () => {
+      exec(cmdDelete({ ...task }));
+      Toast.show('✕', 'Задача удалена · Ctrl+Z отменяет');
+    };
+  };
+
+  const _setupConfirm = () => {
+    $('confirmCancel')?.addEventListener('click', _closeConfirm);
+    $('confirmOk')?.addEventListener('click', () => {
+      _confirmCallback?.();
+      _closeConfirm();
+    });
+    $('confirmOverlay')?.addEventListener('click', e => {
+      if (e.target === $('confirmOverlay')) _closeConfirm();
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && $('confirmOverlay')?.classList.contains('open')) _closeConfirm();
+    });
+  };
+
+  const _closeConfirm = () => {
+    $('confirmOverlay').classList.remove('open');
+    $('confirmOverlay').setAttribute('aria-hidden', 'true');
+    _confirmCallback = null;
+  };
+
+  /* ════════════════════════════════════════
+     CLEAR DONE
+  ════════════════════════════════════════ */
+  const _clearDone = () => {
+    const done = state.tasks.filter(t => t.column === 'done');
+    if (!done.length) { Toast.show('○', 'Done уже пуст'); return; }
+    $('confirmMsg').textContent = `Удалить ${done.length} ${pluralTasks(done.length)} из Done? Это действие можно отменить через Ctrl+Z.`;
+    $('confirmOverlay').classList.add('open');
+    $('confirmOverlay').setAttribute('aria-hidden', 'false');
+    $('confirmOk').focus();
+    _confirmCallback = () => {
+      exec(cmdBulkDelete(done.map(t => ({ ...t }))));
+      Toast.show('✓', `Удалено ${done.length} ${pluralTasks(done.length)}`);
+    };
+  };
+
+  /* ════════════════════════════════════════
+     SEARCH
+  ════════════════════════════════════════ */
   const _debouncedSearch = debounce(() => {
-    state.ui.searchQuery = _el('searchInput').value.trim();
+    state.ui.search = $('searchInput')?.value ?? '';
+    const clear = $('searchClear');
+    if (clear) clear.hidden = !state.ui.search;
+    Storage.saveUI();
+    _syncURL();
     render();
-  }, CONFIG.SEARCH_DELAY);
+  }, C.SEARCH_DELAY);
 
-  function handleSearch() {
-    _debouncedSearch();
-  }
+  const _setupSearch = () => {
+    $('searchInput')?.addEventListener('input', _debouncedSearch);
+    $('searchClear')?.addEventListener('click', () => {
+      $('searchInput').value = '';
+      state.ui.search = '';
+      $('searchClear').hidden = true;
+      render();
+    });
+  };
 
-  function setFilter(btn, filter) {
-    state.ui.activeFilter = filter;
-    document.querySelectorAll('.filter-item').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    render();
-  }
-
-  /* ════════════════════════════════════════════════════════════
-     SIDEBAR & THEME
-  ════════════════════════════════════════════════════════════ */
-
-  function toggleSidebar() {
-    const sidebar = _el('sidebar');
-    const overlay = _el('sidebarOverlay');
-    if (!sidebar) return;
-
+  /* ════════════════════════════════════════
+     SIDEBAR
+  ════════════════════════════════════════ */
+  const toggleSidebar = () => {
+    const sb = $('sidebar'), ov = $('sidebarOverlay');
     if (window.innerWidth <= 768) {
-      sidebar.classList.toggle('mobile-open');
-      overlay?.classList.toggle('visible');
+      sb.classList.toggle('mobile-open');
+      ov?.classList.toggle('visible');
     } else {
       state.ui.sidebarCollapsed = !state.ui.sidebarCollapsed;
-      sidebar.classList.toggle('collapsed', state.ui.sidebarCollapsed);
+      sb.classList.toggle('collapsed', state.ui.sidebarCollapsed);
+      $('sidebarToggle')?.setAttribute('aria-expanded', String(!state.ui.sidebarCollapsed));
     }
-  }
+  };
 
-  function toggleTheme() {
-    const html  = document.documentElement;
-    const next  = html.dataset.theme === 'dark' ? 'light' : 'dark';
-    html.dataset.theme = next;
-    localStorage.setItem(CONFIG.THEME_KEY, next);
-    _syncThemeUI(next);
-  }
+  /* ════════════════════════════════════════
+     SPRINT EDITING
+  ════════════════════════════════════════ */
+  const _setupSprintEdit = () => {
+    const fields = ['sprintName', 'sprintStart', 'sprintEnd', 'sprintGoal'];
+    const keys   = ['name', 'start', 'end', 'goal'];
+    fields.forEach((id, i) => {
+      const el = $(id);
+      if (!el) return;
+      el.textContent = state.sprint[keys[i]];
+      el.addEventListener('blur', () => {
+        state.sprint[keys[i]] = el.textContent.trim() || state.sprint[keys[i]];
+        el.textContent = state.sprint[keys[i]];
+        Storage.saveSprint();
+      });
+      el.addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); el.blur(); }
+        if (e.key === 'Escape') { el.textContent = state.sprint[keys[i]]; el.blur(); }
+      });
+    });
+  };
 
-  function _loadTheme() {
-    const saved  = localStorage.getItem(CONFIG.THEME_KEY);
-    const prefer = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-    const theme  = saved ?? prefer;
+  /* ════════════════════════════════════════
+     THEME
+  ════════════════════════════════════════ */
+  const _applyTheme = theme => {
     document.documentElement.dataset.theme = theme;
-    _syncThemeUI(theme);
-  }
-
-  function _syncThemeUI(theme) {
-    const icon  = _el('themeIcon');
-    const label = _el('themeLabel');
+    const icon  = $('themeIcon'), label = $('themeLabel');
     if (icon)  icon.textContent  = theme === 'dark' ? '☀' : '☾';
     if (label) label.textContent = theme === 'dark' ? 'Светлая тема' : 'Тёмная тема';
-  }
+    try { localStorage.setItem(C.STORAGE_THEME, theme); } catch {}
+  };
 
-  /* ════════════════════════════════════════════════════════════
-     EXPORT / IMPORT
-  ════════════════════════════════════════════════════════════ */
+  const _loadTheme = () => {
+    const saved  = localStorage.getItem(C.STORAGE_THEME);
+    const prefer = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    _applyTheme(saved ?? prefer);
+  };
 
-  function exportData() {
-    Storage.exportJSON();
-  }
+  const toggleTheme = () => {
+    _applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  };
 
-  function triggerImport() {
-    const input = document.createElement('input');
-    input.type   = 'file';
-    input.accept = '.json,application/json';
-    input.addEventListener('change', async () => {
-      const file = input.files[0];
-      if (!file) return;
-      try {
-        const imported = await Storage.importJSON(file);
-        state.tasks = imported;
-        state.undoStack = [];
-        state.redoStack = [];
-        Storage.save(state.tasks);
-        render();
-        _syncUndoButtons();
-        UI.showToast('↑', `Импортировано ${imported.length} ${pluralTasks(imported.length)}`);
-      } catch (err) {
-        UI.showToast('✕', err.message, 'error');
-      }
-    });
-    input.click();
-  }
+  /* ════════════════════════════════════════
+     URL SYNC
+  ════════════════════════════════════════ */
+  const _syncURL = () => {
+    const p = new URLSearchParams();
+    if (state.ui.filter !== 'all') p.set('filter', state.ui.filter);
+    if (state.ui.search)           p.set('q', state.ui.search);
+    if (state.ui.view !== 'board') p.set('view', state.ui.view);
+    const s = p.toString();
+    history.replaceState(null, '', s ? `?${s}` : location.pathname);
+  };
 
-  /* ════════════════════════════════════════════════════════════
-     UI MODULE — toast, announcements, shared UI helpers
-  ════════════════════════════════════════════════════════════ */
+  const _loadURL = () => {
+    const p = new URLSearchParams(location.search);
+    if (p.has('filter')) state.ui.filter = p.get('filter');
+    if (p.has('q'))      state.ui.search = p.get('q');
+    if (p.has('view'))   state.ui.view   = p.get('view');
+  };
 
-  const UI = (() => {
-    let toastTimer;
-
-    function showToast(icon, text, type = 'info') {
-      const toast   = _el('toast');
-      const iconEl  = _el('toastIcon');
-      const textEl  = _el('toastText');
-      if (!toast) return;
-      if (iconEl) iconEl.textContent = icon;
-      if (textEl) textEl.textContent = text;
-      toast.dataset.type = type;
-      toast.classList.add('show');
-      clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => toast.classList.remove('show'), 2800);
-    }
-
-    return { showToast };
+  /* ════════════════════════════════════════
+     TOAST
+  ════════════════════════════════════════ */
+  const Toast = (() => {
+    let t;
+    return {
+      show(icon, text) {
+        const el = $('toast');
+        if (!el) return;
+        $('toastIcon').textContent = icon;
+        el.querySelector('#toastText').textContent = text;
+        el.classList.add('show');
+        clearTimeout(t);
+        t = setTimeout(() => el.classList.remove('show'), 2800);
+      },
+    };
   })();
 
-  /* ════════════════════════════════════════════════════════════
-     ACCESSIBILITY
-  ════════════════════════════════════════════════════════════ */
+  /* ════════════════════════════════════════
+     A11Y
+  ════════════════════════════════════════ */
+  const announce = msg => {
+    const el = $('a11y-live');
+    if (!el) return;
+    el.textContent = '';
+    requestAnimationFrame(() => requestAnimationFrame(() => { el.textContent = msg; }));
+  };
 
-  /** Announce changes to screen readers */
-  function _announce(message) {
-    let region = document.getElementById('a11y-announce');
-    if (!region) {
-      region = document.createElement('div');
-      region.id = 'a11y-announce';
-      region.setAttribute('aria-live', 'assertive');
-      region.setAttribute('aria-atomic', 'true');
-      region.className = 'visually-hidden';
-      document.body.appendChild(region);
-    }
-    region.textContent = '';
-    // Double rAF ensures the DOM update is flushed before setting text
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      region.textContent = message;
-    }));
-  }
-
-  /* ════════════════════════════════════════════════════════════
+  /* ════════════════════════════════════════
      KEYBOARD SHORTCUTS
-  ════════════════════════════════════════════════════════════ */
-
-  function _setupKeyboardShortcuts() {
+  ════════════════════════════════════════ */
+  const _setupShortcuts = () => {
     document.addEventListener('keydown', e => {
-      const inInput = ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName);
+      const inInput = ['INPUT','TEXTAREA'].includes(document.activeElement.tagName)
+        || document.activeElement.isContentEditable;
 
-      // Ctrl/⌘+Z — undo
-      if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
-        e.preventDefault();
-        undoCmd();
-      }
-      // Ctrl/⌘+Shift+Z or Ctrl+Y — redo
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.key === 'z' && e.shiftKey))) {
-        e.preventDefault();
-        redoCmd();
-      }
-      // Ctrl/⌘+K — focus search
-      if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
-        e.preventDefault();
-        _el('searchInput')?.focus();
-      }
-      // N — new task (when not in input)
-      if (e.key === 'n' && !inInput && !_el('modalOverlay')?.classList.contains('open')) {
-        openModal('todo');
-      }
-      // Escape in search — clear search
-      if (e.key === 'Escape' && document.activeElement === _el('searchInput')) {
-        _el('searchInput').value = '';
-        state.ui.searchQuery = '';
-        render();
-        _el('searchInput').blur();
+      if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.key === 'z' && e.shiftKey))) { e.preventDefault(); redo(); }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'k') { e.preventDefault(); $('searchInput')?.focus(); }
+      if (e.key === 'n' && !inInput && !$('modalOverlay')?.classList.contains('open')) openModal('todo');
+      if (e.key === 'Escape' && document.activeElement === $('searchInput')) {
+        $('searchInput').value = ''; state.ui.search = ''; $('searchClear').hidden = true; render();
+        $('searchInput').blur();
       }
     });
-  }
+  };
 
-  /* ════════════════════════════════════════════════════════════
-     DOM HELPERS
-  ════════════════════════════════════════════════════════════ */
+  /* ════════════════════════════════════════
+     SKELETON
+  ════════════════════════════════════════ */
+  const _showSkeleton = () => {
+    C.COLS.forEach(col => {
+      const zone = $(`cards-${col}`);
+      if (!zone) return;
+      zone.innerHTML = [1,2].map(() => `
+        <div class="skeleton-card">
+          <div class="skeleton-line" style="width:60px;height:16px;margin-bottom:8px"></div>
+          <div class="skeleton-line" style="width:85%;height:14px;margin-bottom:5px"></div>
+          <div class="skeleton-line" style="width:60%;height:12px"></div>
+        </div>`).join('');
+    });
+  };
 
-  /** Shorthand for getElementById */
-  function _el(id) {
-    return document.getElementById(id);
-  }
-
-  /* ════════════════════════════════════════════════════════════
+  /* ════════════════════════════════════════
      DEFAULT DATA
-  ════════════════════════════════════════════════════════════ */
-
-  function _defaultTasks() {
-    const offsetDate = (n) => {
-      const d = new Date();
-      d.setDate(d.getDate() + n);
-      return d.toISOString().slice(0, 10);
-    };
+  ════════════════════════════════════════ */
+  const _defaults = () => {
+    const off = n => { const d = new Date(); d.setDate(d.getDate() + n); return d.toISOString().slice(0,10); };
     const now = new Date().toISOString();
     return [
-      { id: uid(), title: 'Спроектировать систему компонентов', desc: 'Figma tokens → CSS variables → документация', priority: 'high',   column: 'todo',  createdAt: now, updatedAt: null, due: offsetDate(5),  order: 0 },
-      { id: uid(), title: 'Настроить CI/CD pipeline',           desc: 'GitHub Actions + деплой на Vercel',              priority: 'medium', column: 'todo',  createdAt: now, updatedAt: null, due: offsetDate(8),  order: 1 },
-      { id: uid(), title: 'Написать unit-тесты',                desc: 'Jest + React Testing Library, coverage > 80%',   priority: 'high',   column: 'todo',  createdAt: now, updatedAt: null, due: offsetDate(-1), order: 2 },
-      { id: uid(), title: 'Рефакторинг модуля авторизации',     desc: 'Переход на zustand + разделение на атомы',       priority: 'low',    column: 'doing', createdAt: now, updatedAt: null, due: offsetDate(3),  order: 0 },
-      { id: uid(), title: 'Оптимизация изображений',            desc: 'WebP + lazy load + srcset',                      priority: 'medium', column: 'doing', createdAt: now, updatedAt: null, due: offsetDate(2),  order: 1 },
-      { id: uid(), title: 'Дизайн-аудит мобильной версии',      desc: 'Lighthouse performance > 90',                   priority: 'high',   column: 'done',  createdAt: now, updatedAt: null, due: null,            order: 0 },
-      { id: uid(), title: 'Интеграция аналитики',               desc: 'Posthog + custom events',                        priority: 'low',    column: 'done',  createdAt: now, updatedAt: null, due: null,            order: 1 },
+      { id:uid(), title:'Спроектировать систему компонентов', desc:'Figma tokens → CSS variables → документация', priority:'high',   column:'todo',  tags:['design','feature'], createdAt:now, updatedAt:null, due:off(5),  order:0 },
+      { id:uid(), title:'Настроить CI/CD pipeline',           desc:'GitHub Actions + деплой на Vercel',              priority:'medium', column:'todo',  tags:['feature'],          createdAt:now, updatedAt:null, due:off(8),  order:1 },
+      { id:uid(), title:'Написать unit-тесты',                desc:'Jest + React Testing Library, coverage > 80%',   priority:'high',   column:'todo',  tags:['bug'],              createdAt:now, updatedAt:null, due:off(-1), order:2 },
+      { id:uid(), title:'Рефакторинг модуля авторизации',     desc:'Переход на zustand, разделение на атомы',        priority:'low',    column:'doing', tags:['review'],           createdAt:now, updatedAt:null, due:off(3),  order:0 },
+      { id:uid(), title:'Оптимизация изображений',            desc:'WebP + lazy load + srcset',                      priority:'medium', column:'doing', tags:['feature'],          createdAt:now, updatedAt:null, due:off(2),  order:1 },
+      { id:uid(), title:'Дизайн-аудит мобильной версии',      desc:'Lighthouse performance > 90',                    priority:'high',   column:'done',  tags:['design'],           createdAt:now, updatedAt:null, due:null,    order:0 },
+      { id:uid(), title:'Интеграция аналитики',               desc:'Posthog + custom events',                        priority:'low',    column:'done',  tags:['feature'],          createdAt:now, updatedAt:null, due:null,    order:1 },
     ];
-  }
+  };
 
-  /* ════════════════════════════════════════════════════════════
+  /* ════════════════════════════════════════
+     PWA
+  ════════════════════════════════════════ */
+  const _registerSW = () => {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('sw.js').catch(() => {});
+    }
+  };
+
+  /* ════════════════════════════════════════
      INIT
-  ════════════════════════════════════════════════════════════ */
+  ════════════════════════════════════════ */
+  document.addEventListener('DOMContentLoaded', () => {
+    _showSkeleton();
 
-  function _init() {
-    // Load data
-    const saved = Storage.load();
-    state.tasks = saved ?? _defaultTasks();
-    if (!saved) Storage.save(state.tasks);
-
-    // Theme (respects OS preference if not set)
+    // Load persisted state
+    Storage.loadUI();
+    _loadURL();
+    Storage.loadSprint();
     _loadTheme();
 
-    // Event delegation for card actions
-    _setupBoardDelegation();
+    // Tasks
+    state.tasks = Storage.loadTasks() ?? _defaults();
+    if (!Storage.loadTasks()) Storage.saveTasks();
 
-    // Keyboard shortcuts
-    _setupKeyboardShortcuts();
+    // Restore search input
+    if (state.ui.search) {
+      const si = $('searchInput');
+      if (si) { si.value = state.ui.search; }
+      const sc = $('searchClear');
+      if (sc) sc.hidden = false;
+    }
 
-    // Sidebar & menu buttons
-    _el('sidebarToggle')?.addEventListener('click', toggleSidebar);
-    _el('mobileMenuBtn')?.addEventListener('click', toggleSidebar);
+    // Restore filter UI
+    $$('.filter-item').forEach(b => b.classList.toggle('active', b.dataset.filter === state.ui.filter));
 
-    // Modal submit
-    _el('modalSubmitBtn')?.addEventListener('click', _handleModalSubmit);
+    // Restore view
+    const bv = $('boardView'), lv = $('listView');
+    if (bv) bv.hidden = state.ui.view !== 'board';
+    if (lv) lv.hidden = state.ui.view !== 'list';
+    $$('.view-btn').forEach(b => {
+      const a = b.dataset.view === state.ui.view;
+      b.classList.toggle('active', a);
+      b.setAttribute('aria-pressed', a);
+    });
 
-    // Set min date for due input
-    _el('taskDue')?.setAttribute('min', new Date().toISOString().slice(0, 10));
+    // Set today date
+    const hd = $('headerDate');
+    if (hd) hd.textContent = new Date().toLocaleDateString('ru-RU', { weekday: 'long', day: 'numeric', month: 'long' });
 
-    // Initial undo button state
-    _syncUndoButtons();
+    // Set min due date
+    $('taskDue')?.setAttribute('min', new Date().toISOString().slice(0, 10));
 
-    // Render
+    // Wire up everything
+    _setupDelegation();
+    _setupSearch();
+    _setupShortcuts();
+    _setupKeyNav();
+    _setupInlineEdit();
+    _setupTagEditor();
+    _setupPrioGroup();
+    _setupConfirm();
+    _setupSprintEdit();
+    _bindDragZones();
+    _syncUndoUI();
+
+    // Sidebar
+    $('sidebarToggle')?.addEventListener('click', toggleSidebar);
+    $('mobileMenuBtn')?.addEventListener('click', toggleSidebar);
+    $('sidebarOverlay')?.addEventListener('click', toggleSidebar);
+
+    // Topbar buttons
+    $('undoBtn')?.addEventListener('click', undo);
+    $('redoBtn')?.addEventListener('click', redo);
+    $('themeBtn')?.addEventListener('click', toggleTheme);
+    $('newTaskBtn')?.addEventListener('click', () => openModal('todo'));
+    $('clearDoneBtn')?.addEventListener('click', _clearDone);
+    $('exportBtn')?.addEventListener('click', () => Storage.exportJSON());
+    $('importBtn')?.addEventListener('click', () => {
+      const input = Object.assign(document.createElement('input'), { type: 'file', accept: '.json,application/json' });
+      input.addEventListener('change', async () => {
+        try {
+          const imported = await Storage.importJSON(input.files[0]);
+          state.tasks = imported;
+          state.undoStack = []; state.redoStack = [];
+          Storage.saveTasks(); render(); _syncUndoUI();
+          Toast.show('↑', `Импортировано ${imported.length} ${pluralTasks(imported.length)}`);
+        } catch (err) { Toast.show('✕', err.message); }
+      });
+      input.click();
+    });
+
+    // Modal close
+    $('modalClose')?.addEventListener('click', closeModal);
+    $('modalCancel')?.addEventListener('click', closeModal);
+    $('modalSubmit')?.addEventListener('click', _submitModal);
+    $('modalOverlay')?.addEventListener('click', e => { if (e.target === $('modalOverlay')) closeModal(); });
+    $('taskDesc')?.addEventListener('input', _updateCharCount);
+
+    // PWA
+    _registerSW();
+
     render();
-  }
+  });
 
-  // Start on DOM ready
-  document.addEventListener('DOMContentLoaded', _init);
-
-  /* ════════════════════════════════════════════════════════════
-     PUBLIC API — only expose what HTML templates need
-  ════════════════════════════════════════════════════════════ */
-  return {
-    openModal,
-    closeModal,
-    closeModalOnOverlay,
-    addTask,
-    clearDone,
-    handleSearch,
-    handleDragOver,
-    handleDragLeave,
-    handleDrop,
-    selectPriority,
-    setFilter,
-    toggleSidebar,
-    toggleTheme,
-    exportData,
-    triggerImport,
-    undo: undoCmd,
-    redo: redoCmd,
-  };
+  /* PUBLIC API */
+  return { openModal, closeModal };
 
 })();
